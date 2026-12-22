@@ -5,8 +5,9 @@ If script reports unsigned it is because windows marked the file as downloaded
 and remote script execution blocks it. You need to run unblock file
 
 The proxy needs Windows PowerShell 5.1 or PowerShell 7, no modules or Node.js.
-Your existing servers still need their own runtimes and credentials. Only
-local stdio MCP tools are supported, not HTTP/SSE, prompts or resources.
+Your existing servers still need their own runtimes and credentials.
+The proxy supports tools over local stdio and Streamable HTTP (JSON or
+SSE responses), not legacy HTTP+SSE, prompts or resources.
 Servers using "npx" require their existing Windows Node.js/npm installation
 with node.exe and npx.cmd on PATH and the standard npm directory layout.
 
@@ -14,8 +15,8 @@ with node.exe and npx.cmd on PATH and the standard npm directory layout.
    Keep proxy.ps1 and servers.json together. Review the script and use your
    organization's normal script approval process if required.
 
-2. Add your existing stdio server definitions (that you want to be lazy-loaded) to servers.json, not to VS Code.
-   The file starts empty. Example for Jira using npx:
+2. Add the servers you want to lazy-load to servers.json, not to VS Code.
+   Example with a local stdio server and a Streamable HTTP endpoint:
 
    {
      "servers": {
@@ -29,11 +30,25 @@ with node.exe and npx.cmd on PATH and the standard npm directory layout.
            "JIRA_EMAIL": "${env:JIRA_EMAIL}",
            "JIRA_API_TOKEN": "${env:JIRA_API_TOKEN}"
          }
+       },
+       "example-http": {
+         "type": "http",
+         "description": "Example local MCP tools.",
+         "url": "http://127.0.0.1:8080/mcp",
+         "headers": {
+           "Authorization": "Bearer ${env:EXAMPLE_MCP_TOKEN}"
+         }
        }
      }
    }
 
-   The description is visible to the model and used to determine when to use the MCP; keep secrets out.
+   Start HTTP servers separately. Use the exact MCP endpoint (redirects are
+   not followed) and HTTPS for non-local connections. Headers are optional;
+   use the header names required by your server. For example, an Unreal
+   endpoint can use "X-MCP-Capability-Token": "${env:UNREAL_MCP_TOKEN}".
+   Set referenced environment variables before launching VS Code or Copilot.
+   The proxy expands header values when connecting, not when listing servers.
+   Do not include secrets in descriptions, URLs or checked-in configuration.
 
 3. Register the proxy ONCE. For Copilot CLI, add this entry inside
    mcpServers in %USERPROFILE%\.copilot\mcp-config.json:
@@ -76,8 +91,10 @@ with node.exe and npx.cmd on PATH and the standard npm directory layout.
    is an example only; use the tool name and parameters returned by search.
    A direct call also starts the selected server if needed.
 
-   The proxy handles one request at a time and reuses processes until the
-   proxy exits or they are idle for 5 minutes. An individual backend response
+   The proxy handles one request at a time and reuses processes and HTTP
+   sessions until the proxy exits or they are idle for 5 minutes. It closes
+   the session, not the HTTP server. An individual backend response
    times out after 60 seconds. To change these limits append e.g.
    "-IdleSeconds", "600", "-TimeoutSeconds", "120" to the proxy args.
    Failed requests are not retried; check the outcome before repeating writes.
+   After a session expires, the next request opens a new session.

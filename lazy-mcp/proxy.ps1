@@ -30,7 +30,23 @@ function Text-Result([string]$Text, [bool]$Failed = $false) {
 }
 
 function Check-Server($Name, $Cfg) {
-    if (($Cfg.type -and $Cfg.type -notin @('stdio', 'local')) -or [string]::IsNullOrWhiteSpace($Cfg.command)) {
+    if ($Cfg.type -eq 'http') {
+        $uri = $Cfg.url -as [uri]
+        if ($Cfg.url -isnot [string] -or !$uri.IsAbsoluteUri -or $uri.Scheme -notin @('http', 'https') -or
+            !$uri.Host -or $uri.UserInfo -or $uri.Fragment) {
+            throw "Server '$Name' needs an absolute HTTP or HTTPS URL without credentials or a fragment."
+        }
+        if ($null -ne $Cfg.headers -and $Cfg.headers -isnot [pscustomobject]) {
+            throw "Server '$Name' expects headers as an object."
+        }
+        foreach ($header in $Cfg.headers.PSObject.Properties) {
+            if ($header.Value -isnot [string] -or $header.Name -in @(
+                'Accept', 'Host', 'Content-Type', 'Content-Length', 'Transfer-Encoding',
+                'Mcp-Session-Id', 'MCP-Protocol-Version')) {
+                throw "Server '$Name' has an invalid or reserved HTTP header '$($header.Name)'."
+            }
+        }
+    } elseif (($Cfg.type -and $Cfg.type -notin @('stdio', 'local')) -or [string]::IsNullOrWhiteSpace($Cfg.command)) {
         throw "Server '$Name' needs a stdio command."
     }
     if (($null -ne $Cfg.args -and $Cfg.args -isnot [array]) -or
@@ -89,10 +105,117 @@ function Quote-Argument([string]$Value) {
     '"' + (($Value -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"'
 }
 
+function New-HttpSession($Cfg) {
+    Add-Type -AssemblyName System.Net.Http
+    $handler = [System.Net.Http.HttpClientHandler]::new()
+    $handler.AllowAutoRedirect = $false
+    $handler.UseCookies = $false
+    $client = [System.Net.Http.HttpClient]::new($handler)
+    try {
+        $client.BaseAddress = [uri]$Cfg.url
+        $client.Timeout = [timespan]::FromSeconds($TimeoutSeconds)
+        $headers = $client.DefaultRequestHeaders
+        $headers.Accept.ParseAdd('application/json, text/event-stream')
+        foreach ($header in $Cfg.headers.PSObject.Properties) {
+            $value = Expand-Env $header.Value
+            if ($value -match '[\r\n]') { throw "Invalid HTTP header '$($header.Name)'." }
+            try { $headers.Add($header.Name, $value) }
+            catch { throw "Invalid HTTP header '$($header.Name)'." }
+        }
+        return @{ Client = $client }
+    } catch {
+        $client.Dispose()
+        throw
+    }
+}
+
+function Send-Http($Session, $Message) {
+    $client = $Session.Client
+    $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Post, $client.BaseAddress)
+    $response = $null
+    try {
+        $request.Content = [System.Net.Http.StringContent]::new((Json $Message), $utf8, 'application/json')
+        $mode = [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead
+        try {
+            $response = $client.SendAsync($request, $mode).GetAwaiter().GetResult()
+        } catch [OperationCanceledException] {
+            throw 'MCP HTTP request timed out waiting for response headers.'
+        } catch [System.Net.Http.HttpRequestException] {
+            throw "MCP HTTP request failed: $($_.Exception.GetBaseException().Message)"
+        }
+        if (!$response.IsSuccessStatusCode) {
+            if ([int]$response.StatusCode -eq 404 -and $Session.HasSessionId) {
+                $Session.HasSessionId = $false
+                throw 'HTTP 404: MCP session expired. The next request will initialize a new session.'
+            }
+            throw "MCP server returned HTTP $([int]$response.StatusCode)."
+        }
+        if (!$Message.method -or $null -eq $Message.id) {
+            if ([int]$response.StatusCode -ne 202) { throw 'Expected HTTP 202 for MCP notification or response.' }
+            return
+        }
+        if ($Message.method -eq 'initialize' -and $response.Headers.Contains('Mcp-Session-Id')) {
+            $ids = @($response.Headers.GetValues('Mcp-Session-Id'))
+            if ($ids.Count -ne 1 -or $ids[0] -notmatch '^[!-~]+$') { throw 'Invalid MCP session ID.' }
+            $client.DefaultRequestHeaders.Add('Mcp-Session-Id', $ids[0])
+            $Session.HasSessionId = $true
+        }
+        # The request loop owns the response until it receives the matching JSON-RPC ID.
+        $result = $response
+        $response = $null
+        return $result
+    } finally {
+        if ($response) { $response.Dispose() }
+        $request.Dispose()
+    }
+}
+
+function Wait-Reply($Task, $Watch, $Method) {
+    $remaining = $TimeoutSeconds * 1000 - $Watch.ElapsedMilliseconds
+    if ($remaining -le 0 -or !$Task.Wait([int]$remaining)) { throw "$Method timed out." }
+    return $Task.GetAwaiter().GetResult()
+}
+
+function Read-Event($Reader, $Watch, $Method) {
+    $data = [Text.StringBuilder]::new()
+    while ($true) {
+        $line = Wait-Reply $Reader.ReadLineAsync() $Watch $Method
+        if ($null -eq $line) { throw "MCP event stream closed during $Method." }
+        if (!$line.Length) {
+            if ($data.Length) { return $data.ToString() }
+            continue
+        }
+        if ($line -cmatch '^data: ?(.*)$') {
+            if ($data.Length) { [void]$data.Append("`n") }
+            [void]$data.Append($Matches[1])
+        }
+    }
+}
+
 function Close-Server($Name) {
     $session = $sessions[$Name]
     if (!$session) { return }
     $sessions.Remove($Name)
+    if ($session.Client) {
+        $cancel = $null
+        $reply = $null
+        try {
+            if ($session.HasSessionId) {
+                $cancel = [Threading.CancellationTokenSource]::new(2000)
+                $reply = $session.Client.DeleteAsync($session.Client.BaseAddress, $cancel.Token).GetAwaiter().GetResult()
+                if (!$reply.IsSuccessStatusCode -and [int]$reply.StatusCode -notin @(404, 405)) {
+                    throw "HTTP $([int]$reply.StatusCode)"
+                }
+            }
+        } catch {
+            [Console]::Error.WriteLine("Error closing HTTP session ${Name}: $_")
+        } finally {
+            if ($reply) { $reply.Dispose() }
+            if ($cancel) { $cancel.Dispose() }
+            $session.Client.Dispose()
+        }
+        return
+    }
     $proc = $session.Process
     try {
         $proc.StandardInput.Close()
@@ -105,41 +228,58 @@ function Close-Server($Name) {
 }
 
 function Send-Server($Session, $Message) {
+    if ($Session.Client) { return Send-Http $Session $Message }
     $Session.Process.StandardInput.WriteLine((Json $Message))
 }
 
 function Request-Server($Session, $Method, $Parameters) {
     $id = ++$script:sequence
     $watch = [Diagnostics.Stopwatch]::StartNew()
-    Send-Server $Session @{ jsonrpc = '2.0'; id = $id; method = $Method; params = $Parameters }
-    while ($true) {
-        $remaining = $TimeoutSeconds * 1000 - $watch.ElapsedMilliseconds
-        $read = $Session.Process.StandardOutput.ReadLineAsync()
-        if ($remaining -le 0 -or !$read.Wait([int]$remaining)) { throw "$Method timed out." }
-        if ($null -eq $read.Result) { throw "Server closed stdout during $Method." }
-        $reply = Read-Json $read.Result
-        if ($reply.jsonrpc -ne '2.0') { throw 'Invalid JSON-RPC message from server.' }
-        if ($null -eq $reply.id) { continue }
-        if ($reply.method) {
-            $response = @{ jsonrpc = '2.0'; id = $reply.id }
-            if ($reply.method -eq 'ping') { $response.result = @{} }
-            else { $response.error = @{ code = -32601; message = 'Unsupported client request' } }
-            Send-Server $Session $response
-            continue
+    $http = Send-Server $Session @{ jsonrpc = '2.0'; id = $id; method = $Method; params = $Parameters }
+    $events = $null
+    try {
+        if ($http) {
+            switch ($http.Content.Headers.ContentType.MediaType) {
+                'application/json' { $body = Wait-Reply $http.Content.ReadAsStringAsync() $watch $Method }
+                'text/event-stream' {
+                    $stream = Wait-Reply $http.Content.ReadAsStreamAsync() $watch $Method
+                    $events = [IO.StreamReader]::new($stream, $utf8)
+                }
+                default { throw "Expected a JSON or SSE response during $Method." }
+            }
         }
-        if ($reply.id -ne $id) { throw 'Unexpected response ID.' }
-        if ($reply.error) { throw "MCP error $($reply.error.code): $($reply.error.message)" }
-        if ($null -eq $reply.result) { throw "Missing result for $Method." }
-        return $reply.result
+        while ($true) {
+            if ($events) {
+                $body = Read-Event $events $watch $Method
+            } elseif (!$http) {
+                $body = Wait-Reply $Session.Process.StandardOutput.ReadLineAsync() $watch $Method
+                if ($null -eq $body) { throw "Server closed stdout during $Method." }
+            }
+            $reply = Read-Json $body
+            if ($reply.jsonrpc -ne '2.0') { throw 'Invalid JSON-RPC message from server.' }
+            if ($http -and !$events -and ($null -eq $reply.id -or $reply.method)) {
+                throw 'Expected a JSON-RPC response from the HTTP server.'
+            }
+            if ($null -eq $reply.id) { continue }
+            if ($reply.method) {
+                $response = @{ jsonrpc = '2.0'; id = $reply.id }
+                if ($reply.method -eq 'ping') { $response.result = @{} }
+                else { $response.error = @{ code = -32601; message = 'Unsupported client request' } }
+                Send-Server $Session $response
+                continue
+            }
+            if ($reply.id -ne $id) { throw 'Unexpected response ID.' }
+            if ($reply.error) { throw "MCP error $($reply.error.code): $($reply.error.message)" }
+            if ($null -eq $reply.result) { throw "Missing result for $Method." }
+            return $reply.result
+        }
+    } finally {
+        if ($events) { $events.Dispose() }
+        if ($http) { $http.Dispose() }
     }
 }
 
-function Get-Session($Name) {
-    if ($sessions.ContainsKey($Name)) {
-        if (!$sessions[$Name].Process.HasExited) { return $sessions[$Name] }
-        Close-Server $Name
-    }
-    $cfg = $servers[$Name]
+function New-StdioSession($Cfg) {
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = Expand-Env $cfg.command
     $launchArgs = $cfg.args
@@ -161,13 +301,26 @@ function Get-Session($Name) {
     foreach ($item in $cfg.env.PSObject.Properties) {
         $start.EnvironmentVariables[$item.Name] = Expand-Env $item.Value
     }
-    $session = @{ Process = [Diagnostics.Process]::Start($start); LastUsed = [datetime]::UtcNow }
+    return @{ Process = [Diagnostics.Process]::Start($start) }
+}
+
+function Get-Session($Name) {
+    if ($sessions.ContainsKey($Name)) {
+        if ($sessions[$Name].Client -or !$sessions[$Name].Process.HasExited) { return $sessions[$Name] }
+        Close-Server $Name
+    }
+    $cfg = $servers[$Name]
+    $session = if ($cfg.type -eq 'http') { New-HttpSession $cfg } else { New-StdioSession $cfg }
+    $session.LastUsed = [datetime]::UtcNow
     $sessions[$Name] = $session
     $init = Request-Server $session 'initialize' @{
         protocolVersion = $versions[0]; capabilities = @{}; clientInfo = $identity
     }
     if ($init.protocolVersion -notin $versions -or $null -eq $init.capabilities.tools) {
         throw 'Server did not negotiate a supported MCP tools connection.'
+    }
+    if ($session.Client) {
+        $session.Client.DefaultRequestHeaders.Add('MCP-Protocol-Version', $init.protocolVersion)
     }
     Send-Server $session @{ jsonrpc = '2.0'; method = 'notifications/initialized' }
     return $session
