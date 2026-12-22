@@ -1,0 +1,83 @@
+Lazy MCP for Windows
+====================
+
+If script reports unsigned it is because windows marked the file as downloaded
+and remote script execution blocks it. You need to run unblock file
+
+The proxy needs Windows PowerShell 5.1 or PowerShell 7, no modules or Node.js.
+Your existing servers still need their own runtimes and credentials. Only
+local stdio MCP tools are supported, not HTTP/SSE, prompts or resources.
+Servers using "npx" require their existing Windows Node.js/npm installation
+with node.exe and npx.cmd on PATH and the standard npm directory layout.
+
+1. Extract the folder to a location you control, e.g. C:\lazy-mcp.
+   Keep proxy.ps1 and servers.json together. Review the script and use your
+   organization's normal script approval process if required.
+
+2. Add your existing stdio server definitions (that you want to be lazy-loaded) to servers.json, not to VS Code.
+   The file starts empty. Example for Jira using npx:
+
+   {
+     "servers": {
+       "jira-access": {
+         "type": "stdio",
+         "description": "Jira issues, sprints and DA- tickets such as DA-123567.",
+         "command": "npx",
+         "args": ["-y", "@mcp/jira-access@latest"],
+         "env": {
+           "JIRA_SITE_URL": "${env:JIRA_SITE_URL}",
+           "JIRA_EMAIL": "${env:JIRA_EMAIL}",
+           "JIRA_API_TOKEN": "${env:JIRA_API_TOKEN}"
+         }
+       }
+     }
+   }
+
+   The description is visible to the model and used to determine when to use the MCP; keep secrets out.
+
+3. Register the proxy ONCE. For Copilot CLI, add this entry inside
+   mcpServers in %USERPROFILE%\.copilot\mcp-config.json:
+
+   "lazy-mcp": {
+     "command": "powershell.exe",
+     "args": ["-NoProfile", "-NonInteractive", "-File", "C:\\[INSERT_FULL_PATH]\\proxy.ps1"],
+     "tools": ["*"]
+   }
+
+   Alternatively in VS Code, run "MCP: Open User Configuration" and add lazy-mcp under
+   servers. Adjust the path to your extracted proxy.ps1:
+
+   {
+     "servers": {
+       "lazy-mcp": {
+         "type": "stdio",
+         "command": "powershell.exe",
+         "args": ["-NoProfile", "-NonInteractive", "-File", "C:\\[INSERT_FULL_PATH]\\proxy.ps1"]
+       }
+     }
+   }
+
+   If permitted, disable any duplicate native entries so they cannot start
+   independently. In VS Code, start lazy-mcp from MCP: List Servers.
+   Restart it after changing servers.json. No sync or tool cache is needed.
+   Only register trusted servers. Leave approvals enabled: an approval for
+   call_tool covers every downstream tool, including writes. Inspect the
+   server, tool and arguments on each call.
+
+4. The model should now be able to infer use of your MCP. Verify MCP not loaded until desired with /context
+
+   search_mcp({}) returns names and descriptions only. A nonempty query
+   matches a literal substring of the name or description, ignoring case.
+   An exact server name wins; otherwise a single match starts the server.
+   The result contains its live tools and input schemas. No match or multiple
+   matches starts nothing. Search by integration name, not by ticket ID.
+
+   call_tool({"server":"jira-access","tool":"get_issue","arguments":{"key":"DA-123567"}})
+   is an example only; use the tool name and parameters returned by search.
+   A direct call also starts the selected server if needed.
+
+   The proxy handles one request at a time and reuses processes until the
+   proxy exits or they are idle for 5 minutes. An individual backend response
+   times out after 60 seconds. To change these limits append e.g.
+   "-IdleSeconds", "600", "-TimeoutSeconds", "120" to the proxy args.
+   Failed requests are not retried; check the outcome before repeating writes.
